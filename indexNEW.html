@@ -576,6 +576,34 @@ function barcodePng(text, showText) {
 /* ---------- XLSX reader (offline; zip + DecompressionStream) ---------- */
 let excelRows = null;   // [{num: BigInt, text: string}]
 
+function colIndexOf(r) {
+  const m = /^([A-Za-z]+)/.exec(r || "");
+  if (!m) return -1;
+  let n = 0;
+  for (const ch of m[1].toUpperCase()) n = n * 26 + ch.charCodeAt(0) - 64;
+  return n - 1;
+}
+function colName(i) { return i >= 0 && i < 26 ? String.fromCharCode(65 + i) : ""; }
+// accepts 826, "826", " 826 ", "826.0", "8.26E2" -> "826"; anything else -> null
+function normNum(s) {
+  s = s.replace(/[\s\u200B-\u200D\u2060\uFEFF]/g, "");
+  if (/^\d+$/.test(s)) return s;
+  if (/^\d+\.0*$/.test(s)) return s.split(".")[0];
+  if (/^\d+(\.\d+)?[eE]\+?\d+$/.test(s)) { const n = Number(s); if (Number.isSafeInteger(n)) return String(n); }
+  return null;
+}
+
+// cleans text read from Excel: xlsx escapes, non-breaking / zero-width chars, control chars, NFC, trim
+function cleanText(s) {
+  return s
+    .replace(/_x([0-9A-Fa-f]{4})_/g, (m, h) => String.fromCharCode(parseInt(h, 16))) // xlsx escapes
+    .replace(/[\u00A0\u2007\u202F]/g, " ")                                            // non-breaking spaces
+    .replace(/[\u200B-\u200D\u2060\uFEFF]/g, "")                                      // zero-width chars
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001C\u001E\u001F]/g, "")             // control chars (keeps \t \n \r and the GS1 separator, ASCII 29)
+    .normalize("NFC")
+    .trim();
+}
+
 async function readXlsx(buf, textCol) {
   const u8 = new Uint8Array(buf), dv = new DataView(buf), dec = new TextDecoder();
   let e = u8.length - 22;
@@ -601,51 +629,66 @@ async function readXlsx(buf, textCol) {
     return await new Response(ds).text();
   }
   const xml = (t) => new DOMParser().parseFromString(t, "application/xml");
+  const E = (n, name) => n.getElementsByTagNameNS("*", name);   // works with or without an XML prefix
 
   const sst = [];
   const sstXml = await get("xl/sharedStrings.xml");
   if (sstXml) {
-    for (const si of xml(sstXml).getElementsByTagName("si")) {
+    for (const si of E(xml(sstXml), "si")) {
       let t = "";
-      for (const x of si.getElementsByTagName("t")) t += x.textContent;
+      for (const x of E(si, "t")) { if (x.parentNode && x.parentNode.localName === "rPh") continue; t += x.textContent; }
       sst.push(t);
     }
   }
 
-  let sheetPath = "xl/worksheets/sheet1.xml";
+  // every sheet, in workbook order; the first one that contains numbers in column A is used
+  const sheetPaths = [];
   const wb = await get("xl/workbook.xml"), rel = await get("xl/_rels/workbook.xml.rels");
   if (wb && rel) {
-    const sh = xml(wb).getElementsByTagName("sheet")[0];
-    const rid = sh && (sh.getAttribute("r:id") || sh.getAttributeNS("http://schemas.openxmlformats.org/officeDocument/2006/relationships", "id"));
-    for (const r of xml(rel).getElementsByTagName("Relationship")) {
-      if (r.getAttribute("Id") === rid) {
-        const t = r.getAttribute("Target");
-        sheetPath = t.startsWith("/") ? t.slice(1) : "xl/" + t;
-      }
+    const relMap = {};
+    for (const r of E(xml(rel), "Relationship")) relMap[r.getAttribute("Id")] = r.getAttribute("Target");
+    for (const sh of E(xml(wb), "sheet")) {
+      const rid = sh.getAttribute("r:id") || sh.getAttributeNS("http://schemas.openxmlformats.org/officeDocument/2006/relationships", "id");
+      const t = relMap[rid];
+      if (t) sheetPaths.push(t.startsWith("/") ? t.slice(1) : "xl/" + t);
     }
   }
-  const sheet = await get(sheetPath);
-  if (!sheet) throw new Error("Worksheet not found in the file");
+  if (!sheetPaths.length) sheetPaths.push("xl/worksheets/sheet1.xml");
 
-  const rows = [];
-  for (const row of xml(sheet).getElementsByTagName("row")) {
-    const cells = {};
-    for (const c of row.getElementsByTagName("c")) {
-      const col = (c.getAttribute("r") || "").replace(/\d/g, "").toUpperCase();
-      if (col !== "A" && col !== textCol) continue;
-      const t = c.getAttribute("t");
-      const v = c.getElementsByTagName("v")[0];
-      let val = "";
-      if (t === "inlineStr") { for (const x of c.getElementsByTagName("t")) val += x.textContent; }
-      else if (t === "s") val = v ? (sst[parseInt(v.textContent, 10)] || "") : "";
-      else val = v ? v.textContent : "";
-      cells[col] = val;
+  const seen = [];
+  let found = false;
+  for (const path of sheetPaths) {
+    const sheet = await get(path);
+    if (!sheet) continue;
+    found = true;
+    const rows = [];
+    for (const row of E(xml(sheet), "row")) {
+      const cells = {};
+      let ci = -1;
+      for (const c of E(row, "c")) {
+        const ri = colIndexOf(c.getAttribute("r"));
+        ci = ri >= 0 ? ri : ci + 1;                  // cells without a position follow the previous one
+        const col = colName(ci);
+        if (col !== "A" && col !== textCol) continue;
+        const t = c.getAttribute("t");
+        if (t === "e") { cells[col] = ""; continue; }   // Excel error values (#VALUE!, #N/A...) are skipped
+        const v = E(c, "v")[0];
+        let val = "";
+        if (t === "inlineStr") { for (const x of E(c, "t")) val += x.textContent; }
+        else if (t === "s") val = v ? (sst[parseInt(v.textContent, 10)] || "") : "";
+        else val = v ? v.textContent : "";
+        cells[col] = cleanText(val);
+      }
+      const raw = cells.A || "";
+      if (seen.length < 5 && raw.trim() !== "") seen.push(raw.trim());
+      const a = normNum(raw);
+      if (a === null) continue;                      // skips headers / blank rows
+      rows.push({ num: BigInt(a), text: cells[textCol] || "", w: a.length });
     }
-    const a = (cells.A || "").trim();
-    if (!/^\d+$/.test(a)) continue;                 // skips headers / blank rows
-    rows.push({ num: BigInt(a), text: cells[textCol] || "", w: a.length });
+    if (rows.length) return rows;
   }
-  return rows;
+  if (!found) throw new Error("Worksheet not found in the file");
+  throw new Error("no numbers found in column A" + (seen.length ? " (values seen in A: " + seen.map((s) => '"' + s.slice(0, 20) + '"').join(", ") + ")" : " (column A is empty)"));
 }
 
 // key for a row numeration: initial key with its last <numWidth> digits replaced by the numeration
@@ -849,7 +892,11 @@ async function download() {
       entries.push({ name: p.folder + "/", dir: true });
       if (withCsv) p.files.forEach((n, fi) => {
         let data;
-        if (p.texts) { const b = new TextEncoder().encode(p.texts[fi]); data = bom ? new Uint8Array([0xEF, 0xBB, 0xBF, ...b]) : b; }
+        if (p.texts) {
+          const tx = p.texts[fi];
+          const b = new TextEncoder().encode(tx === "" ? "" : tx.replace(/\r?\n/g, "\r\n") + "\r\n");   // Windows line endings + trailing newline
+          data = bom ? new Uint8Array([0xEF, 0xBB, 0xBF, ...b]) : b;
+        }
         entries.push({ name: p.folder + "/" + n, dir: false, data });
       });
       if (!p.files.length) continue;
@@ -1106,18 +1153,18 @@ async function readColsBC(buf) {
   const sst = [];
   const sstXml = await get("xl/sharedStrings.xml");
   if (sstXml) {
-    for (const si of xml(sstXml).getElementsByTagName("si")) {
+    for (const si of xml(sstXml).getElementsByTagNameNS("*", "si")) {
       let t = "";
-      for (const x of si.getElementsByTagName("t")) t += x.textContent;
+      for (const x of si.getElementsByTagNameNS("*", "t")) t += x.textContent;
       sst.push(t);
     }
   }
   let sheetPath = "xl/worksheets/sheet1.xml";
   const wb = await get("xl/workbook.xml"), rel = await get("xl/_rels/workbook.xml.rels");
   if (wb && rel) {
-    const sh = xml(wb).getElementsByTagName("sheet")[0];
+    const sh = xml(wb).getElementsByTagNameNS("*", "sheet")[0];
     const rid = sh && (sh.getAttribute("r:id") || sh.getAttributeNS("http://schemas.openxmlformats.org/officeDocument/2006/relationships", "id"));
-    for (const r of xml(rel).getElementsByTagName("Relationship")) {
+    for (const r of xml(rel).getElementsByTagNameNS("*", "Relationship")) {
       if (r.getAttribute("Id") === rid) {
         const t = r.getAttribute("Target");
         sheetPath = t.startsWith("/") ? t.slice(1) : "xl/" + t;
@@ -1127,17 +1174,21 @@ async function readColsBC(buf) {
   const sheet = await get(sheetPath);
   if (!sheet) throw new Error("Worksheet not found in the file");
   const rows = [];
-  for (const row of xml(sheet).getElementsByTagName("row")) {
-    let b = "", c = "";
-    for (const cell of row.getElementsByTagName("c")) {
-      const col = (cell.getAttribute("r") || "").replace(/\d/g, "").toUpperCase();
+  for (const row of xml(sheet).getElementsByTagNameNS("*", "row")) {
+    let b = "", c = "", ci = -1;
+    for (const cell of row.getElementsByTagNameNS("*", "c")) {
+      const ri = colIndexOf(cell.getAttribute("r"));
+      ci = ri >= 0 ? ri : ci + 1;
+      const col = colName(ci);
       if (col !== "B" && col !== "C") continue;
       const t = cell.getAttribute("t");
-      const v = cell.getElementsByTagName("v")[0];
+      if (t === "e") continue;                       // Excel error values are skipped
+      const v = cell.getElementsByTagNameNS("*", "v")[0];
       let val = "";
-      if (t === "inlineStr") { for (const x of cell.getElementsByTagName("t")) val += x.textContent; }
+      if (t === "inlineStr") { for (const x of cell.getElementsByTagNameNS("*", "t")) val += x.textContent; }
       else if (t === "s") val = v ? (sst[parseInt(v.textContent, 10)] || "") : "";
       else val = v ? v.textContent : "";
+      val = cleanText(val);
       if (col === "B") b = val; else c = val;
     }
     rows.push({ b, c });
@@ -1246,7 +1297,8 @@ function uDownload() {
   try {
     const bom = $("uBom").checked, enc = new TextEncoder(), used = new Set();
     const entries = uGroups.filter((g) => uSelected.has(g.c)).map((g) => {
-      const b = enc.encode(uLines(g).join("\n"));
+      const ls = uLines(g);
+      const b = enc.encode(ls.length ? ls.join("\r\n") + "\r\n" : "");   // Windows line endings + trailing newline
       return { name: uFileName(g.c, used), data: bom ? new Uint8Array([0xEF, 0xBB, 0xBF, ...b]) : b };
     });
     const blob = buildZip(entries);
